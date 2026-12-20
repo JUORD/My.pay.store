@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "ChatGPT Task Runner",
+  "version": "0.3.0",
+  "description": "Runs a user-started ChatGPT task by sending follow-up dots, pausing for 2002, and resuming on request.",
+  "permissions": ["storage", "notifications"],
+  "host_permissions": ["https://chatgpt.com/*", "https://www.chatgpt.com/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "ChatGPT Task Runner", "default_popup": "popup.html" },
+  "content_scripts": [{
+    "matches": ["https://chatgpt.com/*", "https://www.chatgpt.com/*"],
+    "js": ["content.js"],
+    "run_at": "document_idle"
+  }]
+}
