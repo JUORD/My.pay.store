@@ -1,100 +1,254 @@
 (() => {
   if (window.__chatgptTaskRunnerLoaded) return;
   window.__chatgptTaskRunnerLoaded = true;
+
   const KEY = "chatgptTaskRunnerState";
-  let state = {mode:"stopped", waiting:false, lastAssistant:"", lastUser:"", timer:null, stableTimer:null};
-  const save = () => chrome.storage.local.set({[KEY]:{mode:state.mode,waiting:state.waiting}});
-  const status = () => state.mode === "running" ? "يعمل" : state.mode === "paused" ? "متوقف مؤقتاً" : "متوقف";
-  const notify = (title,message) => chrome.runtime.sendMessage({type:"TASK_RUNNER_NOTIFY",title,message}).catch(()=>{});
-  const visible = el => !!(el && el.getClientRects().length && getComputedStyle(el).visibility !== "hidden");
-  function composer(){
-    return document.querySelector('#prompt-textarea') ||
+  const state = {
+    mode: "stopped",
+    waitingForReply: false,
+    sending: false,
+    lastProcessedAssistant: "",
+    lastUser: "",
+    candidateText: "",
+    candidateSince: 0,
+    retryAt: 0
+  };
+
+  const save = () => chrome.storage.local.set({
+    [KEY]: { mode: state.mode, waitingForReply: state.waitingForReply }
+  });
+  const status = () => state.mode === "running" ? "يعمل" :
+    state.mode === "paused" ? "متوقف مؤقتاً" : "متوقف";
+  const notify = (title, message) => {
+    try {
+      const p = chrome.runtime.sendMessage({ type: "TASK_RUNNER_NOTIFY", title, message });
+      if (p && p.catch) p.catch(() => {});
+    } catch (_) {}
+  };
+  const visible = el => !!(el && el.getClientRects().length &&
+    getComputedStyle(el).visibility !== "hidden" && getComputedStyle(el).display !== "none");
+
+  function composer() {
+    return document.querySelector("#prompt-textarea") ||
+      document.querySelector('textarea[placeholder]') ||
       document.querySelector('[contenteditable="true"][data-placeholder]') ||
       document.querySelector('div[contenteditable="true"]');
   }
-  function sendText(text){
-    const el=composer(); if(!el) return false;
-    el.focus();
-    if(el.tagName==="TEXTAREA" || el.tagName==="INPUT"){
-      const setter=Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el),"value")?.set;
-      if(setter) setter.call(el,text); else el.value=text;
-      el.dispatchEvent(new Event("input",{bubbles:true}));
-    } else {
-      el.replaceChildren();
-      const p=document.createElement("p");p.textContent=text;el.appendChild(p);
-      el.dispatchEvent(new InputEvent("input",{bubbles:true,inputType:"insertText",data:text}));
+
+  function sendButton(el) {
+    const form = el && el.closest("form");
+    const selectors = [
+      'button[data-testid="send-button"]',
+      'button[aria-label*="Send message" i]',
+      'button[aria-label*="Send" i]',
+      'button[aria-label*="إرسال"]',
+      'form button[type="submit"]'
+    ];
+    for (const selector of selectors) {
+      const found = (form && form.querySelector(selector)) || document.querySelector(selector);
+      if (visible(found) && !found.disabled && found.getAttribute("aria-disabled") !== "true") return found;
     }
-    const form=el.closest("form");
-    const submit=form?.querySelector('button[type="submit"]') ||
-      document.querySelector('button[data-testid="send-button"]') ||
-      document.querySelector('button[aria-label*="Send"],button[aria-label*="إرسال"]');
-    if(submit && !submit.disabled){submit.click();return true;}
-    el.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",code:"Enter",bubbles:true}));
-    el.dispatchEvent(new KeyboardEvent("keyup",{key:"Enter",code:"Enter",bubbles:true}));
-    return true;
+    return null;
   }
-  function messages(role){
-    const selectors=role==="assistant"
+
+  async function sendText(value) {
+    if (state.sending) return false;
+    const el = composer();
+    if (!el) return false;
+    state.sending = true;
+    try {
+      el.focus();
+      if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+        const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+        if (setter) setter.call(el, value);
+        else el.value = value;
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      } else {
+        el.replaceChildren();
+        const paragraph = document.createElement("p");
+        paragraph.textContent = value;
+        el.appendChild(paragraph);
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: value }));
+      }
+
+      // Wait for React/the composer to enable its actual Send button.
+      await new Promise(resolve => setTimeout(resolve, 350));
+      let button = sendButton(el);
+      if (!button) {
+        await new Promise(resolve => setTimeout(resolve, 700));
+        button = sendButton(el);
+      }
+      if (!button) {
+        state.retryAt = Date.now() + 1800;
+        return false;
+      }
+
+      button.click();
+      state.waitingForReply = true;
+      state.candidateText = "";
+      state.candidateSince = 0;
+      state.retryAt = 0;
+      save();
+      return true;
+    } catch (error) {
+      state.retryAt = Date.now() + 1800;
+      return false;
+    } finally {
+      state.sending = false;
+    }
+  }
+
+  function messages(role) {
+    const selector = role === "assistant"
       ? '[data-message-author-role="assistant"]'
       : '[data-message-author-role="user"]';
-    return [...document.querySelectorAll(selectors)].filter(visible);
+    return [...document.querySelectorAll(selector)].filter(visible);
   }
-  function textOf(el){return (el?.innerText||el?.textContent||"").trim();}
-  function generating(){
-    return [...document.querySelectorAll("button")].some(b=>visible(b) &&
-      /stop generating|停止生成|إيقاف التوليد/i.test((b.getAttribute("aria-label")||"")+" "+textOf(b)));
+  const textOf = el => (el?.innerText || el?.textContent || "").trim();
+
+  function generating() {
+    const buttons = [...document.querySelectorAll("button")].filter(visible);
+    return buttons.some(button => {
+      const label = (button.getAttribute("aria-label") || "") + " " + textOf(button);
+      return /stop generating|停止生成|إيقاف التوليد|إيقاف الإجابة/i.test(label);
+    });
   }
-  function maybeClickNativeSummaryContinue(){
-    const candidates=[...document.querySelectorAll('button,[role="button"],a')].filter(visible);
-    const match=candidates.find(el=>/continue in new chat|start a new chat|new chat with summary|متابعة في محادثة جديدة|محادثة جديدة.*ملخص|ابدأ محادثة جديدة/i.test(textOf(el)));
-    if(match){match.click();return true;}
-    return false;
+
+  function clickSummaryContinue() {
+    const candidates = [...document.querySelectorAll('button,[role="button"],a')].filter(visible);
+    const target = candidates.find(el =>
+      /continue in new chat|start a new chat|new chat with summary|متابعة في محادثة جديدة|محادثة جديدة.*ملخص|ابدأ محادثة جديدة/i.test(textOf(el)) ||
+      /continue.*new chat|new chat.*summary/i.test(el.getAttribute("aria-label") || "")
+    );
+    if (!target) return false;
+    target.click();
+    state.waitingForReply = false;
+    state.lastProcessedAssistant = "";
+    state.candidateText = "";
+    state.candidateSince = 0;
+    save();
+    return true;
   }
-  function handleAssistantCompletion(){
-    if(state.mode!=="running" || generating()) return;
-    const last=messages("assistant").at(-1); if(!last) return;
-    const content=textOf(last); if(!content || content===state.lastAssistant) return;
-    clearTimeout(state.stableTimer);
-    state.stableTimer=setTimeout(()=>{
-      if(state.mode!=="running" || generating()) return;
-      const latest=messages("assistant").at(-1); const latestText=textOf(latest);
-      if(!latestText || latestText!==content) return;
-      state.lastAssistant=latestText;
-      if(/(^|\D)2002(\D|$)/.test(latestText)){
-        state.mode="paused";state.waiting=true;save();
-        notify("ChatGPT يحتاجك","ظهر الرمز 2002. افتح ChatGPT وتابع المحادثة، ثم أرسل «أنا مشيت» بعد الانتهاء.");
-        return;
-      }
-      if(maybeClickNativeSummaryContinue()){
-        state.waiting=true;save();
-        notify("متابعة المحادثة","تم اختيار متابعة ChatGPT في محادثة جديدة. انتظر تحميل المحادثة.");
-        setTimeout(()=>{state.waiting=false;if(state.mode==="running")sendText(".");},5000);
-        return;
-      }
-      if(!state.waiting) sendText(".");
-    },1800);
-  }
-  function checkUserResume(){
-    const last=messages("user").at(-1);const value=textOf(last);
-    if(value && value!==state.lastUser){state.lastUser=value;
-      if(/أنا\s*مشيت|انا\s*مشيت/.test(value) && state.mode==="paused"){
-        state.mode="running";state.waiting=false;save();setTimeout(()=>sendText("."),900);
-      }
+
+  async function processReply() {
+    if (state.mode !== "running" || !state.waitingForReply || state.sending) return;
+    if (generating()) {
+      state.candidateText = "";
+      state.candidateSince = 0;
+      return;
+    }
+
+    const last = messages("assistant").at(-1);
+    const current = textOf(last);
+    if (!current || current === state.lastProcessedAssistant) return;
+
+    if (current !== state.candidateText) {
+      state.candidateText = current;
+      state.candidateSince = Date.now();
+      return;
+    }
+    // Require a stable assistant response before sending the next prompt.
+    if (Date.now() - state.candidateSince < 3200) return;
+    if (generating() || textOf(messages("assistant").at(-1)) !== current) return;
+
+    state.lastProcessedAssistant = current;
+    state.waitingForReply = false;
+
+    if (/(^|\\D)2002(\\D|$)/.test(current)) {
+      state.mode = "paused";
+      save();
+      notify("ChatGPT يحتاجك", "ظهر الرمز 2002. أكمل بنفسك، ثم أرسل «أنا مشيت» لاستئناف التكرار.");
+      return;
+    }
+
+    if (clickSummaryContinue()) {
+      notify("متابعة المحادثة", "تم الضغط على خيار متابعة المحادثة الجديدة إذا كان ظاهراً.");
+      return;
+    }
+
+    // Send the next dot automatically. Retry if the page has not enabled Send yet.
+    const sent = await sendText(".");
+    if (!sent && state.mode === "running") {
+      state.waitingForReply = false;
+      state.retryAt = Date.now() + 1500;
     }
   }
-  const observer=new MutationObserver(()=>{checkUserResume();handleAssistantCompletion();});
-  observer.observe(document.documentElement,{childList:true,subtree:true,characterData:true});
-  chrome.runtime.onMessage.addListener((msg,_sender,reply)=>{
-    if(msg?.type!=="TASK_RUNNER") return;
-    if(msg.action==="status"){reply({status:status()});return true;}
-    if(msg.action==="start"){
-      state.mode="running";state.waiting=false;state.lastAssistant=textOf(messages("assistant").at(-1));save();
-      const ok=sendText(msg.task);
-      if(!ok){state.mode="stopped";save();reply({status:"تعذر البدء",error:"لم أجد مربع كتابة ChatGPT."});return true;}
-      reply({status:"بدأت المهمة"});return true;
+
+  async function tick() {
+    if (state.mode === "running" && !state.waitingForReply && !state.sending &&
+        state.retryAt && Date.now() >= state.retryAt) {
+      state.retryAt = 0;
+      await sendText(".");
+      return;
     }
-    if(msg.action==="pause"){state.mode="paused";save();reply({status:status()});return true;}
-    if(msg.action==="stop"){state.mode="stopped";state.waiting=false;clearTimeout(state.stableTimer);save();reply({status:status()});return true;}
+
+    const lastUser = textOf(messages("user").at(-1));
+    if (lastUser && lastUser !== state.lastUser) {
+      state.lastUser = lastUser;
+      if (/أنا\\s*مشيت|انا\\s*مشيت/.test(lastUser) && state.mode === "paused") {
+        state.mode = "running";
+        state.waitingForReply = false;
+        state.retryAt = 0;
+        save();
+        await sendText(".");
+        return;
+      }
+    }
+    await processReply();
+  }
+
+  chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
+    if (msg?.type !== "TASK_RUNNER") return;
+    if (msg.action === "status") {
+      reply({ status: status() });
+      return true;
+    }
+    if (msg.action === "start") {
+      state.mode = "running";
+      state.waitingForReply = false;
+      state.sending = false;
+      state.lastProcessedAssistant = textOf(messages("assistant").at(-1));
+      state.lastUser = textOf(messages("user").at(-1));
+      state.candidateText = "";
+      state.candidateSince = 0;
+      state.retryAt = 0;
+      save();
+      sendText(msg.task).then(ok => {
+        if (!ok) {
+          state.mode = "stopped";
+          state.waitingForReply = false;
+          save();
+          reply({ status: "تعذر الإرسال", error: "لم أتمكن من الضغط على زر الإرسال. تأكد أن مربع الكتابة ظاهر ثم أعد المحاولة." });
+        } else {
+          reply({ status: "بدأت المهمة، وسيتم إرسال النقاط تلقائياً." });
+        }
+      });
+      return true;
+    }
+    if (msg.action === "pause") {
+      state.mode = "paused";
+      save();
+      reply({ status: status() });
+      return true;
+    }
+    if (msg.action === "stop") {
+      state.mode = "stopped";
+      state.waitingForReply = false;
+      state.retryAt = 0;
+      save();
+      reply({ status: status() });
+      return true;
+    }
   });
-  chrome.storage.local.get(KEY,data=>{if(data[KEY]?.mode==="running"){state.mode="paused";save();}});
+
+  chrome.storage.local.get(KEY, data => {
+    if (data[KEY]?.mode === "running") {
+      state.mode = "paused";
+      save();
+    }
+  });
+
+  setInterval(() => { tick().catch(() => {}); }, 700);
 })();
