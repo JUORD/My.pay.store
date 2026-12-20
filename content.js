@@ -156,7 +156,7 @@
     state.lastProcessedAssistant = current;
     state.waitingForReply = false;
 
-    if (/(^|\\D)2002(\\D|$)/.test(current)) {
+    if (/(^|\D)2002(\D|$)/.test(current)) {
       state.mode = "paused";
       save();
       notify("ChatGPT يحتاجك", "ظهر الرمز 2002. أكمل بنفسك، ثم أرسل «أنا مشيت» لاستئناف التكرار.");
@@ -187,7 +187,7 @@
     const lastUser = textOf(messages("user").at(-1));
     if (lastUser && lastUser !== state.lastUser) {
       state.lastUser = lastUser;
-      if (/أنا\\s*مشيت|انا\\s*مشيت/.test(lastUser) && state.mode === "paused") {
+      if (/أنا\s*مشيت|انا\s*مشيت/.test(lastUser) && state.mode === "paused") {
         state.mode = "running";
         state.waitingForReply = false;
         state.retryAt = 0;
